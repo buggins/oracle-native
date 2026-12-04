@@ -6,6 +6,11 @@ All notable changes to oracle-native are documented here. The format follows
 
 ## Unreleased
 
+## 0.7.1 — 2026-12-04
+
+The pool drops connections whose session ended while they were idle
+(dbwire's `IdleCheck`, #101); dbwire 0.9.13.
+
 ### Fixed
 
 - The pool no longer hands out a connection whose session ended while it was idle
@@ -14,7 +19,7 @@ All notable changes to oracle-native are documented here. The format follows
   implements dbwire's `IdleCheck` (buggins/dbwire#102): the server sends nothing unasked to an idle session,
   so any data or the end of the stream closes the socket (no logoff), and the pool opens another one. The
   check doesn't wait for the server; the answer to a late cancel is left to the next call. A kill without
-  `IMMEDIATE` still shows only at the next call (ORA-00028, #75) (#101).
+  `IMMEDIATE` still shows only at the next call (ORA-00028, #75) (#101, PR #102).
 
 ### Changed
 
