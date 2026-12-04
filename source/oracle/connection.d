@@ -21,7 +21,7 @@ module oracle.connection;
 
 import std.conv : to;
 import dbwire.client.hosts : connectFirst, orderHosts;
-import dbwire.client.pool : Poolable;
+import dbwire.client.pool : IdleCheck, Poolable;
 import dbwire.io.backend : IoBackend, backendFor;
 import dbwire.io.buffer : BufferedReader, StringArena;
 import dbwire.io.transport : Transport, UrgentDataTransport;
@@ -61,7 +61,7 @@ rows are read or it is closed. The connection is not thread-safe. Call
 Transactions are explicit: changes are committed by `commit` (or by DDL
 statements), unless `ConnectionOptions.autoCommit` is set.
 +/
-final class Connection : Poolable
+final class Connection : Poolable, IdleCheck
 {
     package enum State
     {
@@ -733,6 +733,56 @@ final class Connection : Poolable
     void ping() @safe
     {
         bareCall(FunctionCode.ping);
+    }
+
+    /++
+    For the connection pool (dbwire's `IdleCheck`): whether this idle
+    connection is still usable, without waiting for the server.
+
+    Returns: false if it must not be used; the pool then closes and drops it.
+    The server sends nothing unasked to an idle session, so any data, the end
+    of the stream (`ALTER SYSTEM KILL SESSION ... IMMEDIATE`, a restart, a
+    dropped connection) or a broken stream means the session is gone, and the
+    socket is closed here, without a logoff (#101); the server rolls back what
+    the session left. A kill without `IMMEDIATE` shows only at the next call
+    (ORA-00028). A connection with a cancel pending gives true: the server's
+    answer to it may come now, and the next call reads it. A closed or busy
+    connection gives false too, as
+    does a fiber-mode one asked from another thread than its own, whose socket
+    isn't touched (`ConnectionPool` keeps fiber-mode connections per thread, so
+    it never asks so).
+
+    Throws: other exceptions than `DbException` (an interrupted vibe.d task);
+    the socket is then closed, since the check may have been cut short.
+    +/
+    bool idleConnectionAlive() @safe
+    {
+        import core.atomic : atomicLoad;
+        import dbwire.exception : DbException;
+
+        if (state != State.ready || inCall || !onOwnerThread)
+            return false; // nothing to check, or not ours to touch (another thread's socket)
+        if (atomicLoad(cancelPending))
+            return true; // the RESET and ORA-01013 of a late cancel may be what arrived: the next call reads them
+        bool sent;
+        {
+            scope (failure)
+            {
+                // e.g. an interrupted vibe.d task: the probe may have been cut short (no logoff, as below)
+                state = State.closed;
+                transport.close();
+            }
+            try
+                sent = reader.reader.buffered > 0 || tns.dataAvailable();
+            catch (DbException e)
+                sent = true; // a broken stream: as gone as a closed one
+        }
+        if (!sent)
+            return true;
+        // no rollback, logoff or EOF (close()): they would wait for answers on a dead or out-of-sync stream
+        state = State.closed;
+        transport.close();
+        return false;
     }
 
     /++
@@ -2720,6 +2770,93 @@ version (unittest)
         }
     }());
     assert(conn.isOpen && !conn.isBusy);
+}
+
+// The pool's idle check (dbwire's IdleCheck): nothing from the server, alive; any data (the server never sends
+// unasked), the end of the stream or a failed socket check closes the connection and gives false (#101)
+@safe unittest
+{
+    static final class IdleTransport : Transport
+    {
+        MockTransport mock;
+        bool ended; // dataAvailable reports the end of the stream (the mock has no end)
+        bool broken; // dataAvailable throws, as for a failed socket
+        bool interrupted; // dataAvailable throws another exception, as vibe.d's InterruptException
+
+        this() @safe
+        {
+            mock = new MockTransport;
+        }
+
+        override size_t read(scope ubyte[] buffer) @safe
+        {
+            return mock.read(buffer);
+        }
+
+        override void write(scope const(ubyte)[] data) @safe
+        {
+            mock.write(data);
+        }
+
+        override bool dataAvailable() @safe
+        {
+            if (broken)
+                throw new ConnectionException("Socket check failed: test");
+            if (interrupted)
+                throw new Exception("interrupted");
+            return ended || mock.dataAvailable;
+        }
+
+        override void close() @safe nothrow
+        {
+            mock.close();
+        }
+
+        override bool connected() const @safe nothrow
+        {
+            return mock.connected;
+        }
+
+        override void setTimeouts(Duration receive, Duration send) @safe
+        {
+        }
+    }
+
+    foreach (how; 0 .. 3)
+    {
+        auto t = new IdleTransport;
+        auto conn = Connection.scripted(t);
+        t.mock.clearWritten();
+        assert(conn.idleConnectionAlive());
+        assert(conn.idleConnectionAlive()); // checking consumed nothing
+        if (how == 0)
+            t.mock.feed(markerPacket(MarkerType.reset));
+        t.ended = how == 1;
+        t.broken = how == 2;
+        assert(!conn.idleConnectionAlive() && !conn.isOpen);
+        assert(!conn.idleConnectionAlive()); // closed: still false
+        assert(t.mock.written.length == 0, "the check wrote to a dead connection");
+    }
+
+    // another exception (an interrupt) closes the socket, without a logoff, and passes
+    {
+        import std.exception : collectException;
+
+        auto u = new IdleTransport;
+        auto c = Connection.scripted(u);
+        u.mock.clearWritten();
+        u.interrupted = true;
+        assert(collectException(c.idleConnectionAlive()) !is null && !c.isOpen && u.mock.written.length == 0);
+    }
+
+    // a late cancel: its answer arrives while the connection is idle and is left to the next call
+    import core.atomic : atomicStore;
+
+    auto t = new IdleTransport;
+    auto conn = Connection.scripted(t);
+    atomicStore(conn.cancelPending, true);
+    t.mock.feed(markerPacket(MarkerType.reset));
+    assert(conn.idleConnectionAlive() && conn.isOpen);
 }
 
 // close() with an open transaction rolls it back before the logoff, which would commit it; if the rollback fails,

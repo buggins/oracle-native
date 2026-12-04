@@ -324,6 +324,60 @@ void testKilledSession()
     }
 }
 
+/// A pooled connection whose session was killed with IMMEDIATE while idle is dropped when taken, before the first
+/// call (#101). Needs ALTER SYSTEM and SELECT on V$SESSION (granted in CI); skipped without them.
+void testPoolKilledWhileIdle()
+{
+    import core.thread : Thread;
+    import core.time : msecs, seconds;
+    import std.stdio : writeln;
+    import std.string : indexOf;
+
+    auto pool = new ConnectionPool(serverDsn("pool_max=1"));
+    scope (exit)
+        pool.close();
+    Connection killed;
+    string session;
+    {
+        auto c = pool.lockConnection();
+        killed = c.connection;
+        if (auto e = collectException!ServerException(session = scalar(c, "SELECT SID || ',' || SERIAL# FROM v$session "
+                ~ "WHERE sid = SYS_CONTEXT('USERENV', 'SID')")))
+        {
+            writeln("  (skipped: no SELECT on V$SESSION: ", e.msg, ")");
+            return;
+        }
+    }
+    enforce(pool.idleConnections == 1, "returned");
+    auto admin = connectToServer();
+    scope (exit)
+        admin.close();
+    auto e = collectException!ServerException(admin.exec("ALTER SYSTEM KILL SESSION '" ~ session ~ "' IMMEDIATE"));
+    if (e !is null && e.code == 1031)
+    {
+        writeln("  (skipped: no ALTER SYSTEM privilege)");
+        return;
+    }
+    enforce(e is null || e.code == 31, e is null ? "" : e.msg); // ORA-00031: marked for kill
+    const sid = session[0 .. session.indexOf(',')];
+    bool gone;
+    foreach (i; 0 .. 200) // until the session is gone
+    {
+        gone = scalar(admin, "SELECT COUNT(*) FROM v$session WHERE sid = " ~ sid ~ " AND serial# = "
+                ~ session[session.indexOf(',') + 1 .. $]) == "0";
+        if (gone)
+            break;
+        Thread.sleep(50.msecs);
+    }
+    enforce(gone, "the killed session is still there after 10 s");
+    // The server closed the socket when it ended the session; give the end of the stream time to arrive. (A retry
+    // loop can't be used: a failing call would close the connection, so the test would pass without the check.)
+    Thread.sleep(2.seconds);
+    auto c = pool.lockConnection();
+    enforce(c.connection !is killed, "the killed connection was handed out");
+    enforce(scalar(c, "SELECT 1 FROM dual") == "1", "the new connection works");
+}
+
 /// With `auto_commit`, every statement is committed at once.
 void testAutoCommit()
 {

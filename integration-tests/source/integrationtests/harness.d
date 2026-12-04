@@ -50,6 +50,7 @@ immutable TestCase[] allTests = [
     TestCase("auto-commit", &testAutoCommit, true),
     TestCase("close() rolls an open transaction back", &testCloseRollsBack, true),
     TestCase("a killed session closes the connection", &testKilledSession, true),
+    TestCase("a pooled connection killed while idle is dropped", &testPoolKilledWhileIdle, true),
     TestCase("call timeout", &testCallTimeout, true),
     TestCase("call timeout property", &testCallTimeoutProperty, true),
     TestCase("server errors keep the connection", &testServerErrors, true),
