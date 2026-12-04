@@ -117,6 +117,12 @@ jobs:
         run: |
           docker exec ${{ job.services.oracle.id }} bash -c \
             "echo 'EXEC DBMS_CONNECTION_POOL.START_POOL();' | sqlplus -s / as sysdba"
+      - name: Out-of-band breaks (DISABLE_OOB off; the container's IP, past Docker's port proxy, which drops urgent data)
+        run: |
+          docker exec ${{ job.services.oracle.id }} bash -c \
+            'for f in $(ls $ORACLE_HOME/network/admin/sqlnet.ora ${ORACLE_BASE_HOME:-/none}/network/admin/sqlnet.ora ${ORACLE_BASE_CONFIG:-/none}/network/admin/sqlnet.ora 2>/dev/null | sort -u); do sed -i "/^DISABLE_OOB/d" "$f"; done'
+          ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' ${{ job.services.oracle.id }} | awk '{print $1}')
+          echo "ORACLE_OOB_HOST=$ip:1521" >> "$GITHUB_ENV"
       - name: TLS proxies (TCPS stand-ins; the second requires client certificates)
         run: |
           sh integration-tests/tls/start-proxy.sh 127.0.0.1:1521 2484

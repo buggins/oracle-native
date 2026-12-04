@@ -267,9 +267,8 @@ struct ConnectionOptions
     `Connection.cancel` does) and the server's ORA-01013 is thrown as a
     `StatementTimeoutException`; the connection stays usable, and an open
     transaction stays open. A call that ended before the server saw the cancel
-    keeps its result. If the server then sends nothing for 5 seconds (the
-    cancel can't interrupt some waits: `DBMS_SESSION.SLEEP`, and a row-lock
-    wait on some versions: 21c and 23ai, not 18c; 19c not checked), or the
+    keeps its result. If the server then sends nothing for 5 seconds (it
+    notices an in-band cancel only when it polls for one, see `oob`), or the
     cancel can't be sent, the connection is closed (`ConnectionException`) and
     the server rolls back the open transaction. While the server goes on
     sending the rest of its response after the cancel, the call can last
@@ -280,6 +279,29 @@ struct ConnectionOptions
     for an open connection, and a `ConnectionPool` restores it (#84).
     +/
     Duration callTimeout;
+
+    /++
+    Out-of-band breaks (`oob=true`; off by default, #80): `Connection.cancel`
+    and the call timeout first send one byte of TCP urgent data, which the
+    server notices at once, also in a row-lock wait or `DBMS_SESSION.SLEEP`
+    (1–3 ms on 18c, 21c and 23ai), then the usual in-band INTERRUPT. Without
+    it, the server notices the INTERRUPT only when it polls for one: about
+    every 2 seconds in a row-lock wait and 5 seconds in `DBMS_SESSION.SLEEP`
+    with the default configuration, much less often with a high
+    `BREAK_POLL_SKIP` in the server's `sqlnet.ora` (the `gvenzl` container
+    images set 1000).
+
+    It takes effect only where the server accepts out-of-band breaks (not with
+    `DISABLE_OOB=ON` in its `sqlnet.ora`, which the `gvenzl` images for 21c and
+    later set) and the connection can send urgent data (TCP on POSIX systems:
+    not over TLS, not on Windows); `Connection.outOfBandBreaks` tells. Some
+    networks drop urgent data, Docker's userland proxy for published ports
+    among them: there a server that asks for the out-of-band check waits for
+    it, and connecting fails after `connectTimeout` (with no connect timeout,
+    it hangs), with a hint in the error. Turn it on for direct connections
+    only.
+    +/
+    bool oob;
 
     /++
     The directory with `tnsnames.ora`, for connect aliases (`parse("SALES")`);
@@ -571,7 +593,7 @@ struct ConnectionOptions
     `program`, `machine`, `osuser`, `terminal`, `time_zone`, `sdu`,
     `auto_commit` (flag), `fetch_size`, `statement_cache_size`, `lob_locators` (flag),
     `connect_timeout`, `transport_connect_timeout`, `send_timeout`,
-    `receive_timeout`, `call_timeout` (seconds), `host_selection` (`in_order`, `random`,
+    `receive_timeout`, `call_timeout` (seconds), `oob` (flag), `host_selection` (`in_order`, `random`,
     `round_robin`), `load_balance` (flag), `io_mode` or `io` (`auto`, `phobos`, `vibe`;
     both keys, in any case, may be given only with the same mode),
     `config_dir` (where `tnsnames.ora` is).
@@ -735,6 +757,9 @@ struct ConnectionOptions
                 break;
             case "call_timeout":
                 o.callTimeout = parseSeconds(key, value);
+                break;
+            case "oob":
+                o.oob = parseFlag(key, value);
                 break;
             case "host_selection":
                 o.hostSelection = parseEnumValue!HostSelection(key, value);
@@ -987,6 +1012,8 @@ private string quoteValue(string v) @safe pure
     assert(o.connectTimeout == 5.seconds && o.sessionTimeZone == "UTC");
     assert(ConnectionOptions.parse("oracle://db/ORCL?connect_timeout=0").connectTimeout == Duration.zero);
     assert(ConnectionOptions.parse("oracle://db/ORCL?call_timeout=1.5").callTimeout == 1500.msecs);
+    assert(!ConnectionOptions.parse("oracle://db/ORCL").oob);
+    assert(ConnectionOptions.parse("oracle://db/ORCL?oob=true").oob);
 
     o = ConnectionOptions.parse("tcps://db.example.com/sales:dedicated/inst2?tls_ca_file=ca.pem");
     assert(o.secure && o.endpoints == [HostPort("db.example.com", 2484)] && o.serviceName == "sales");

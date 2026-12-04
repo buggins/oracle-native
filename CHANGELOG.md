@@ -6,6 +6,27 @@ All notable changes to oracle-native are documented here. The format follows
 
 ## Unreleased
 
+### Added
+
+- Out-of-band breaks, opt-in (`oob=true`, `ConnectionOptions.oob`; #80):
+  `cancel()` and the call timeout send one byte of TCP urgent data before
+  the in-band INTERRUPT, so the server stops even a row-lock wait or
+  `DBMS_SESSION.SLEEP` within milliseconds instead of at its next poll
+  (about 2 or 5 seconds). They work where the server accepts them (not with
+  `DISABLE_OOB=ON` in its `sqlnet.ora`) and the connection can send urgent
+  data (TCP on POSIX systems: not over TLS, not on Windows);
+  `Connection.outOfBandBreaks` tells. Off by default: networks that drop
+  urgent data (Docker's port proxy for published ports) make connecting fail
+  after `connect_timeout`. Needs dbwire 0.9.11 (`UrgentDataTransport`).
+
+### Fixed
+
+- The documentation said that 21c and 23ai don't interrupt a row-lock wait.
+  That came from the `gvenzl` container images, which set `DISABLE_OOB=ON`
+  and `BREAK_POLL_SKIP=1000`; with the default configuration the server
+  notices an in-band cancel within a few seconds there too (checked on 18c,
+  21c and 23ai).
+
 ## 0.6.2 — 2026-11-27
 
 The wait for the server's answer after a call timeout allows 5 seconds
