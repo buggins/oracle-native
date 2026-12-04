@@ -4,6 +4,11 @@ The test server: `ORACLE_HOST` (`host` or `host:port`), `ORACLE_SERVICE`
 
 TLS tests need a TCPS endpoint: `ORACLE_TLS_HOST` (`host:port`) and
 `ORACLE_TLS_CA` (the CA certificate file); they are skipped without them.
+
+The out-of-band break test needs `ORACLE_OOB_HOST` (`host:port`): the same
+server reached past Docker's userland port proxy, which drops TCP urgent data
+(e.g. the container's IP address), on a server without `DISABLE_OOB=ON` in its
+`sqlnet.ora`; it is skipped without it.
 +/
 module integrationtests.server;
 
@@ -39,9 +44,27 @@ string password()
 /// The URL for the test server, with extra `params` (`key=value&...`).
 string serverDsn(string params = null)
 {
+    return dsnFor(environment.get("ORACLE_HOST", ""), params);
+}
+
+// The URL for the test database at `host`, with extra `params`
+private string dsnFor(string host, string params)
+{
     return "oracle://" ~ encodeComponent(userName()) ~ ":" ~ encodeComponent(
-            password()) ~ "@"
-        ~ environment.get("ORACLE_HOST", "") ~ "/" ~ serviceName() ~ (params.length ? "?" ~ params : "");
+            password()) ~ "@" ~ host ~ "/"
+        ~ serviceName() ~ (params.length ? "?" ~ params : "");
+}
+
+/// The test server past any port proxy, for out-of-band breaks (`ORACLE_OOB_HOST`); empty if not set.
+string oobHost()
+{
+    return environment.get("ORACLE_OOB_HOST", "");
+}
+
+/// Connects to the test server at `oobHost`, with extra `params`.
+Connection connectToOobHost(string params = null)
+{
+    return new Connection(ConnectionOptions.fromDsn(dsnFor(oobHost(), params)));
 }
 
 /// Options for the test server.

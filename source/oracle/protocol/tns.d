@@ -15,6 +15,7 @@ module oracle.protocol.tns;
 import std.conv : to;
 import dbwire.io.buffer : fromBigEndian, toBigEndian;
 import core.time : Duration;
+import dbwire.io.backend : IoLock;
 import dbwire.io.transport : Transport;
 import oracle.exception : ConnectionException, ProtocolException;
 
@@ -53,7 +54,7 @@ enum TnsVersion : ushort
 {
     minimum = 300, /// the lowest version offered
     minAccepted = 315, /// 12.1: 4-byte packet lengths, 32-bit SDU; older servers are refused
-    withAcceptFlags = 318, /// 18c: accept flags 2
+    withAcceptFlags = 318, /// 21c: accept flags 2 (18c negotiates 317)
     endOfResponse = 319, /// 23ai: END_OF_RESPONSE
 }
 
@@ -85,6 +86,26 @@ struct Accept
     uint flags2;
 }
 
+/// Service options of CONNECT and ACCEPT packets.
+enum ServiceOptions : ushort
+{
+    dontCare = 0x0001, /// no preference
+    canReceiveAttention = 0x0400, /// out-of-band breaks (#80)
+}
+
+/// Connect flags 2 of a CONNECT packet.
+enum ConnectFlags2 : uint
+{
+    checkOob = 0x00000001, /// the client can check out-of-band breaks (#80)
+}
+
+/// CONTROL packet types.
+enum ControlType : ushort
+{
+    inbandNotification = 8, /// an error number, e.g. the session ended
+    resetOob = 9, /// the server turns out-of-band breaks off for the session (#80)
+}
+
 /// Accept flags 2.
 enum AcceptFlags2 : uint
 {
@@ -105,9 +126,12 @@ enum PacketFlags : ubyte
 
 /++
 Builds a CONNECT packet (and, if the connect data is long, the DATA packet that
-follows it). Native Network Encryption is declined (`NA_DISABLED`).
+follows it). Native Network Encryption is declined (`NA_DISABLED`). With
+`offerOob`, the client offers out-of-band breaks (service option
+`canReceiveAttention`, connect flag 2 `checkOob`; #80).
 +/
-ubyte[][] buildConnect(string connectData, uint sdu, ushort tnsVersion, ubyte flags = 0) @safe pure nothrow
+ubyte[][] buildConnect(string connectData, uint sdu, ushort tnsVersion, ubyte flags = 0, bool offerOob = false) @safe
+pure nothrow
 {
     import std.algorithm.comparison : min;
 
@@ -131,7 +155,7 @@ ubyte[][] buildConnect(string connectData, uint sdu, ushort tnsVersion, ubyte fl
     p[5] = flags;
     u16(8, tnsVersion);
     u16(10, TnsVersion.minimum);
-    u16(12, 0x0001); // service options: don't care
+    u16(12, offerOob ? ServiceOptions.dontCare | ServiceOptions.canReceiveAttention : ServiceOptions.dontCare);
     u16(14, min(sdu, 0xFFFF));
     u16(16, min(sdu, 0xFFFF)); // TDU
     u16(18, 0x4F98); // protocol characteristics
@@ -143,6 +167,7 @@ ubyte[][] buildConnect(string connectData, uint sdu, ushort tnsVersion, ubyte fl
     p[33] = 0x84;
     u32(58, sdu);
     u32(62, sdu); // TDU
+    u32(70, offerOob ? ConnectFlags2.checkOob : 0); // connect flags 2
     if (!longData)
         p ~= cast(const(ubyte)[]) connectData;
     u16(0, cast(uint) p.length);
@@ -154,6 +179,23 @@ ubyte[][] buildConnect(string connectData, uint sdu, ushort tnsVersion, ubyte fl
     d[0] = cast(ubyte)(d.length >> 8);
     d[1] = cast(ubyte) d.length;
     return [p, d];
+}
+
+/// Whether the server accepts the out-of-band breaks a CONNECT offered (#80).
+bool acceptsOob(const Accept a) @safe pure nothrow @nogc
+{
+    return (a.options & ServiceOptions.canReceiveAttention) != 0;
+}
+
+/++
+Whether the server asks the client to check out-of-band breaks: an urgent byte
+and a RESET marker right after the ACCEPT. Only from TNS version 318 (accept
+flags 2); 18c (317) never asks and closes the connection when it gets the
+check anyway (#80).
++/
+bool wantsOobCheck(const Accept a) @safe pure nothrow @nogc
+{
+    return a.tnsVersion >= TnsVersion.withAcceptFlags && (a.flags2 & AcceptFlags2.checkOob) != 0;
 }
 
 /// Parses the body of an ACCEPT packet (the whole packet, header included).
@@ -285,6 +327,23 @@ final class TnsStream : Transport
     bool endOfResponse;
     /// Whether a pipeline's responses are read: MARKER packets are skipped (no reset handshake).
     bool inPipeline;
+    /++
+    Whether breaks are out-of-band for this session: the server accepted them
+    and hasn't turned them off with a CONTROL `resetOob` (#80). Read by a
+    cancel from another thread, hence atomic.
+    +/
+    shared bool oob;
+    /++
+    The connection's write lock, if set: the reset handshake sends its RESET
+    under it. A cancel from another thread sends its urgent byte and the
+    INTERRUPT marker under the same lock, and the server answers the urgent
+    byte at once: without the lock, the RESET could go out before the
+    INTERRUPT, which the server then takes for a second break and answers
+    with an ORA-01013 for the next call. Seen on 18c in one series of runs
+    (14 to 17 of 50 cancels), gone with the lock; later runs didn't reproduce
+    it even without the lock, so it depends on timing (#80).
+    +/
+    IoLock writeLock;
     /// Called before each read from `transport` (the connection's call timeout waits there), if set.
     void delegate() @safe beforeRead;
 
@@ -489,7 +548,15 @@ final class TnsStream : Transport
     +/
     private void reset(ubyte markerType) @safe
     {
-        sendMarker(MarkerType.reset);
+        if (writeLock !is null)
+        {
+            writeLock.lock();
+            scope (exit)
+                writeLock.unlock();
+            sendMarker(MarkerType.reset);
+        }
+        else
+            sendMarker(MarkerType.reset);
         while (markerType != MarkerType.reset)
         {
             const p = readPacket();
@@ -504,8 +571,12 @@ final class TnsStream : Transport
     {
         if (p.length < 10)
             throw new ProtocolException("Truncated CONTROL packet");
+        import core.atomic : atomicStore;
+
         const type = fromBigEndian!ushort(p[8 .. 10][0 .. 2]);
-        if (type == 8 && p.length >= 18) // in-band notification: an error number
+        if (type == ControlType.resetOob)
+            atomicStore(oob, false); // breaks go in-band from now on
+        if (type == ControlType.inbandNotification && p.length >= 18) // an error number
         {
             const error = fromBigEndian!uint(p[14 .. 18][0 .. 4]);
             if (error == 12_572 || error == 2396)
@@ -562,4 +633,71 @@ final class TnsStream : Transport
     const ubyte[] head = [0, 0, 0, 0, 4, 0, 0, 0, 1, 0, 0, 23];
     const refuse = head ~ cast(const(ubyte)[]) "(ERR=12514)(VSNNUM=0)x";
     assert(parseRefuse(refuse, text) == 12_514 && text == "(ERR=12514)(VSNNUM=0)x");
+}
+
+// Out-of-band breaks: the CONNECT offer, what the ACCEPT says, and a CONTROL that turns them off (#80)
+@safe unittest
+{
+    import core.atomic : atomicLoad, atomicStore;
+    import dbwire.io.mock : MockTransport;
+
+    const plain = buildConnect("(DESCRIPTION=)", 8192, TnsVersion.endOfResponse)[0];
+    const offer = buildConnect("(DESCRIPTION=)", 8192, TnsVersion.endOfResponse, 0, true)[0];
+    assert(plain[12 .. 14] == [0x00, 0x01] && plain[70 .. 74] == [0, 0, 0, 0]);
+    assert(offer[12 .. 14] == [0x04, 0x01] && offer[70 .. 74] == [0, 0, 0, 1]);
+
+    Accept a;
+    a.tnsVersion = 317;
+    a.options = 0x0401;
+    assert(acceptsOob(a) && !wantsOobCheck(a)); // 18c: accepted, never a check (no accept flags 2)
+    a.tnsVersion = 318;
+    a.flags2 = AcceptFlags2.checkOob;
+    assert(acceptsOob(a) && wantsOobCheck(a)); // 21c and later ask for the check
+    a.options = 0x0001; // DISABLE_OOB=ON in the server's sqlnet.ora
+    assert(!acceptsOob(a));
+
+    // a CONTROL of type 9 (resetOob) in the middle of a response: breaks go in-band from then on
+    auto t = new MockTransport;
+    auto tns = new TnsStream(t);
+    tns.largeLengths = true;
+    atomicStore(tns.oob, true);
+    t.feed([0, 0, 0, 10, PacketType.control, 0, 0, 0, 0, 9]);
+    t.feed([0, 0, 0, 11, PacketType.data, 0, 0, 0, 0, 0, 7]);
+    ubyte[1] b;
+    assert(tns.read(b[]) == 1 && b[0] == 7);
+    assert(!atomicLoad(tns.oob));
+}
+
+// The reset handshake sends its RESET under the connection's write lock, so that it can't overtake the INTERRUPT a
+// cancel from another thread sends after its urgent byte (#80)
+@safe unittest
+{
+    import dbwire.io.mock : MockTransport;
+
+    static final class RecordingLock : IoLock
+    {
+        string[] events;
+
+        void lock() @safe
+        {
+            events ~= "lock";
+        }
+
+        void unlock() @safe
+        {
+            events ~= "unlock";
+        }
+    }
+
+    auto t = new MockTransport;
+    auto tns = new TnsStream(t);
+    tns.largeLengths = true;
+    auto lock = new RecordingLock;
+    tns.writeLock = lock;
+    t.feed([0, 0, 0, 11, PacketType.marker, 0, 0, 0, 1, 0, MarkerType.reset]);
+    t.feed([0, 0, 0, 11, PacketType.data, 0, 0, 0, 0, 0, 7]);
+    ubyte[1] b;
+    assert(tns.read(b[]) == 1 && b[0] == 7);
+    assert(lock.events == ["lock", "unlock"]);
+    assert(t.written.length == 11 && t.written[4] == PacketType.marker && t.written[10] == MarkerType.reset);
 }

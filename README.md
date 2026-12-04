@@ -123,9 +123,18 @@ before 21c get the text.
 Statements are kept parsed per connection (option `statement_cache_size`,
 default 20) and run again with new values only. `Connection.cancel` (from
 another thread or task; for a fiber-mode connection, a task of its own
-thread) stops a running call with ORA-01013. The server checks for it while
-it works, not while it waits for a lock or in `DBMS_SESSION.SLEEP`; a call that
-ends before the server sees the cancel keeps its result. The option
+thread) stops a running call with ORA-01013; a call that ends before the
+server sees the cancel keeps its result. The server notices this in-band
+cancel when it polls for one: at once while it works, every 2 seconds or so
+in a row-lock wait and about 5 seconds in `DBMS_SESSION.SLEEP` (much less
+often when its `sqlnet.ora` sets a high `BREAK_POLL_SKIP`, as the `gvenzl`
+container images do). The option `oob=true` adds out-of-band breaks: one byte
+of TCP urgent data, which stops even a waiting call within milliseconds,
+where the server accepts them (not with `DISABLE_OOB=ON`, which the `gvenzl`
+images for 21c and later set) and the connection can send it (not over TLS,
+not on Windows; `Connection.outOfBandBreaks` tells). It is off by default:
+some networks drop urgent data, Docker's port proxy for published ports
+among them, and then connecting fails after `connect_timeout`. The option
 `call_timeout` (seconds) cancels a call (one round trip, its transfer
 included) that waits longer for the server, and
 throws `StatementTimeoutException` (ORA-01013); if the server then sends

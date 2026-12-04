@@ -24,7 +24,7 @@ import dbwire.client.hosts : connectFirst, orderHosts;
 import dbwire.client.pool : Poolable;
 import dbwire.io.backend : IoBackend, backendFor;
 import dbwire.io.buffer : BufferedReader, StringArena;
-import dbwire.io.transport : Transport;
+import dbwire.io.transport : Transport, UrgentDataTransport;
 import dbwire.tls.transport : TlsContext, TlsOptions, TlsTransport;
 import core.thread : Thread;
 import core.time : Duration, MonoTime;
@@ -87,6 +87,7 @@ final class Connection : Poolable
     private CachedStatement[string] statements; // the statement cache, by SQL text
     private ulong useCounter; // for the least recently used statement
     private IoLock writeLock; // writes from cancel() and the calls
+    private UrgentDataTransport urgentTransport; // out-of-band breaks: set when the server accepted them (#80)
     private shared bool cancelPending; // an INTERRUPT was sent and its ORA-01013 not yet read
     private bool inCall; // a request is sent or its response not yet read (`guarded` is running)
     private bool callRunning; // a call (after the login) is sent and its response being read: the call timeout applies
@@ -161,7 +162,9 @@ final class Connection : Poolable
             transport = t;
             tns = new TnsStream(t);
             tns.beforeRead = &awaitResponseData;
+            tns.writeLock = writeLock;
             tns.largeLengths = true;
+            urgentTransport = cast(UrgentDataTransport) t;
             reader = TtcReader(new BufferedReader(tns), new StringArena);
             negotiatedFieldVersion = serverFieldVersion = fieldVersion;
             sessionZone = UTC();
@@ -583,6 +586,18 @@ final class Connection : Poolable
     }
 
     /++
+    Whether breaks (`cancel`, the call timeout) are out-of-band on this
+    connection: the `oob` option is on, the transport can send urgent data and
+    the server accepted out-of-band breaks without turning them off (#80).
+    +/
+    @property bool outOfBandBreaks() const @safe nothrow
+    {
+        import core.atomic : atomicLoad;
+
+        return tns !is null && atomicLoad(tns.oob);
+    }
+
+    /++
     Cancels the running call: a statement being executed or rows being
     fetched. The call then fails with ORA-01013 and the connection stays
     usable. This is the one method that may be called from another thread
@@ -594,9 +609,12 @@ final class Connection : Poolable
     that arrives after the call ended interrupts nothing, the call returns its
     result, and the server's answer to the cancel is dropped (#76). It does
     nothing either while an earlier cancel is not yet answered. The server
-    checks for a cancel while it works, not in `DBMS_SESSION.SLEEP`, and on
-    some versions (21c and 23ai, not 18c; 19c not checked) not while it waits
-    for a row lock: such a call goes on until the wait ends.
+    notices an in-band cancel only when it polls for one: about every 2 seconds
+    in a row-lock wait and 5 seconds in `DBMS_SESSION.SLEEP` with the default
+    configuration, much less often with a high `BREAK_POLL_SKIP` (checked on
+    18c, 21c and 23ai). With the `oob` option, where the server accepts
+    out-of-band breaks (`outOfBandBreaks`), a cancel arrives within
+    milliseconds (#80).
     +/
     void cancel() @safe nothrow
     {
@@ -622,7 +640,13 @@ final class Connection : Poolable
                 return false; // nothing running, or already cancelled (a second INTERRUPT would get a second answer)
             atomicStore(cancelPending, true);
             try
+            {
+                // out-of-band: an urgent byte first, which the server notices at once; the INTERRUPT then gets the
+                // one answer whether the byte arrives or a network drops it (checked on 18c, 21c, 23ai; #80)
+                if (atomicLoad(tns.oob) && urgentTransport !is null)
+                    urgentTransport.sendUrgent('!'); // false (a full send buffer): in-band only
                 tns.sendMarker(MarkerType.interrupt);
+            }
             catch (Exception e)
             {
                 // part of the marker may be out: close, so that the reading side sees a broken connection
@@ -2213,6 +2237,29 @@ final class Connection : Poolable
         connectFirst(orderHosts(options.endpoints, options.hostSelection), &tryHost, "Oracle Database");
     }
 
+    /++
+    After an ACCEPT for a CONNECT that offered out-of-band breaks: turns them on
+    when the server accepts them, and runs the check when it asks for it (an
+    urgent byte, then a RESET marker; the server answers nothing). #80
+
+    Returns: whether the check was sent.
+    +/
+    private bool enableOob(UrgentDataTransport urgent, const Accept a) @safe
+    {
+        import core.atomic : atomicStore;
+
+        if (!acceptsOob(a))
+            return false;
+        urgentTransport = urgent;
+        atomicStore(tns.oob, true);
+        if (!wantsOobCheck(a))
+            return false;
+        if (!urgent.sendUrgent('!'))
+            throw new ConnectionException("The out-of-band check couldn't be sent");
+        tns.sendMarker(MarkerType.reset);
+        return true;
+    }
+
     private Transport open(HostPort endpoint) @safe
     {
         auto raw = options.transportFactory !is null ? options.transportFactory(endpoint.host, endpoint.port,
@@ -2262,6 +2309,7 @@ final class Connection : Poolable
         const osUser = options.osUser.length ? options.osUser : userName();
         string connectData = options.connectDescriptor(endpoint, program, machine, osUser);
         ubyte connectFlags;
+        bool oobChecked; // the out-of-band check was sent (a network that drops urgent data then hangs)
 
         // the listener: CONNECT until ACCEPT, following redirects
         foreach (attempt; 0 .. 10)
@@ -2269,13 +2317,18 @@ final class Connection : Poolable
             transport = open(endpoint);
             tns = new TnsStream(transport);
             tns.beforeRead = &awaitResponseData;
-            tns.writePackets(buildConnect(connectData, options.sdu, TnsVersion.endOfResponse, connectFlags));
+            tns.writeLock = writeLock; // the RESET of a reset handshake never overtakes a cancel's INTERRUPT (#80)
+            // out-of-band breaks: offered only when asked for and the transport can send urgent data (#80)
+            auto urgent = options.oob ? cast(UrgentDataTransport) transport : null;
+            const offerOob = urgent !is null && urgent.canSendUrgent;
+            tns.writePackets(buildConnect(connectData, options.sdu, TnsVersion.endOfResponse, connectFlags, offerOob));
             auto p = tns.readPacket();
             foreach (resend; 0 .. 10)
             {
                 if (p.type != PacketType.resend)
                     break;
-                tns.writePackets(buildConnect(connectData, options.sdu, TnsVersion.endOfResponse, connectFlags));
+                tns.writePackets(buildConnect(connectData, options.sdu, TnsVersion.endOfResponse, connectFlags,
+                        offerOob));
                 p = tns.readPacket();
             }
             if (p.type == PacketType.resend)
@@ -2295,6 +2348,8 @@ final class Connection : Poolable
                 // 23ai ends every response with END_OF_RESPONSE when offered (needed for pipelining)
                 tns.endOfResponse = a.tnsVersion >= TnsVersion.endOfResponse
                     && (a.flags2 & AcceptFlags2.hasEndOfResponse) != 0;
+                if (offerOob)
+                    oobChecked = enableOob(urgent, a);
                 break;
             }
             if (p.type == PacketType.refuse)
@@ -2322,7 +2377,16 @@ final class Connection : Poolable
 
         // negotiation
         tns.sendData(buildProtocolMessage(oracleClientName));
-        serverInfo = readProtocolResponse(reader);
+        try
+            serverInfo = readProtocolResponse(reader);
+        catch (ConnectionException e)
+        {
+            if (!oobChecked)
+                throw e;
+            enum hint = " (after the out-of-band check: a network that drops TCP urgent data, such as Docker's proxy"
+                ~ " for published ports, makes the server wait; connect without oob=true)";
+            throw new ConnectionException(e.msg ~ hint, e);
+        }
         serverFieldVersion = serverInfo.compileCaps.length > Cap.fieldVersion ? serverInfo
             .compileCaps[Cap.fieldVersion] : 0;
         negotiatedFieldVersion = serverFieldVersion < clientFieldVersion ? serverFieldVersion : clientFieldVersion;
@@ -2982,12 +3046,15 @@ version (unittest)
     }
 
     // A server silent until it gets an INTERRUPT, which it answers as `mode` says; waits return at once
-    private final class TimeoutServer : Transport, WaitableTransport
+    private final class TimeoutServer : Transport, WaitableTransport, UrgentDataTransport
     {
         import core.time : Duration;
 
         MockTransport mock;
         TimeoutMode mode;
+        int urgentSent; // out-of-band breaks: the urgent bytes sent (#80)
+        bool urgentFull; // sendUrgent reports a full send buffer
+        bool urgentFails; // sendUrgent throws
         void delegate() @safe userCancel; // TimeoutMode.userCancel: called on the first wait
         const(ubyte)[][] pieces; // TimeoutMode.trickles: the answer, one piece per wait
         bool interruptSeen;
@@ -3058,6 +3125,22 @@ version (unittest)
 
         override void setTimeouts(Duration receive, Duration send) @safe
         {
+        }
+
+        @property bool canSendUrgent() @safe nothrow
+        {
+            return true;
+        }
+
+        bool sendUrgent(ubyte b) @safe
+        {
+            if (urgentFails)
+                throw new ConnectionException("urgent send failed");
+            if (urgentFull)
+                return false;
+            assert(b == '!');
+            urgentSent++;
+            return true;
         }
 
         @property bool canWaitForData() @safe
@@ -3162,6 +3245,86 @@ version (unittest)
         t.mock.feed(errorResponse(0));
         conn.exec("UPDATE t SET n = 2");
     }
+}
+
+// Out-of-band breaks: the call timeout (and cancel()) send an urgent byte, then the INTERRUPT, which gets the one
+// answer; a full send buffer: the INTERRUPT alone; a failed urgent send closes, naming the cause; with breaks off,
+// no urgent byte (#80)
+@safe unittest
+{
+    import core.atomic : atomicStore;
+    import core.time : msecs;
+    import std.exception : collectException;
+
+    foreach (variant; ["urgent", "full", "fails", "off"])
+    {
+        auto t = new TimeoutServer;
+        t.mode = TimeoutMode.answers;
+        t.urgentFull = variant == "full";
+        t.urgentFails = variant == "fails";
+        ConnectionOptions o;
+        o.callTimeout = 1.msecs;
+        auto conn = Connection.scripted(t, scriptedFieldVersion, o);
+        atomicStore(conn.tns.oob, variant != "off");
+        assert(conn.outOfBandBreaks == (variant != "off"));
+        if (variant == "fails")
+        {
+            const e = collectException!ConnectionException(conn.exec("UPDATE t SET n = 1"));
+            assert(e !is null && e.msg == "The call ran into the call timeout (1 ms), and the cancel couldn't be "
+                    ~ "sent: urgent send failed", e is null ? "no exception" : e.msg);
+            assert(!conn.isOpen);
+            continue;
+        }
+        const e = collectException!StatementTimeoutException(conn.exec("UPDATE t SET n = 1"));
+        assert(e !is null && e.code == 1013, variant);
+        assert(t.urgentSent == (variant == "urgent" ? 1 : 0), variant);
+        assert(conn.isOpen && !conn.isBusy && !conn.cancelPending, variant);
+        t.mock.feed(errorResponse(0));
+        conn.exec("UPDATE t SET n = 2");
+    }
+}
+
+// After the ACCEPT: breaks stay in-band when the server declines; on without a check for 18c (version 317); the
+// check (an urgent byte, then a RESET marker) when the server asks for it; a full send buffer fails the connect (#80)
+@safe unittest
+{
+    import core.atomic : atomicStore;
+    import std.exception : assertThrown;
+
+    Connection fresh(out TimeoutServer t) @safe
+    {
+        t = new TimeoutServer;
+        auto conn = Connection.scripted(t);
+        atomicStore(conn.tns.oob, false);
+        return conn;
+    }
+
+    TimeoutServer t;
+    Accept a;
+    a.tnsVersion = 319;
+    a.options = 0x0001; // DISABLE_OOB=ON
+    a.flags2 = AcceptFlags2.checkOob;
+    auto conn = fresh(t);
+    assert(!conn.enableOob(t, a));
+    assert(!conn.outOfBandBreaks && t.urgentSent == 0 && t.mock.written.length == 0);
+
+    a.options = 0x0401;
+    a.tnsVersion = 317; // 18c
+    a.flags2 = 0;
+    conn = fresh(t);
+    assert(!conn.enableOob(t, a)); // on, but no check
+    assert(conn.outOfBandBreaks && t.urgentSent == 0 && t.mock.written.length == 0);
+
+    a.tnsVersion = 318;
+    a.flags2 = AcceptFlags2.checkOob;
+    conn = fresh(t);
+    assert(conn.enableOob(t, a)); // the check was sent
+    assert(conn.outOfBandBreaks && t.urgentSent == 1);
+    assert(t.mock.written == markerPacket(MarkerType.reset));
+
+    conn = fresh(t);
+    t.urgentFull = true;
+    assertThrown!ConnectionException(conn.enableOob(t, a));
 }
 
 // A call keeps the call timeout it started with: a change while it runs applies from the next call (#84)

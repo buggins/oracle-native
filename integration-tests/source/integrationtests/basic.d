@@ -190,8 +190,8 @@ void testCallTimeoutProperty()
 }
 
 /// The call timeout: a busy call gets ORA-01013 as `StatementTimeoutException`, the connection and its
-/// transaction stay. A row-lock wait: Oracle 18c interrupts it the same way; 21c and 23ai can't, so the
-/// connection is closed and the server rolls back (#76).
+/// transaction stay. A row-lock wait: the server notices the in-band INTERRUPT only when it polls for one, so
+/// either outcome may come, the timeout or a closed connection after the 5 seconds' grace (#76, #80).
 void testCallTimeout()
 {
     import core.time : MonoTime, seconds;
@@ -224,11 +224,12 @@ void testCallTimeout()
     conn.rollback();
     enforce(scalar(conn, "SELECT COUNT(*) FROM itest_call_timeout") == "0", "rollback after the timeout");
 
-    // a row lock: Oracle 21c and 23ai don't interrupt the wait, so the connection is closed after the 5 seconds'
-    // grace; 18c does, and the call ends with the timeout (19c not checked). 18c notices the INTERRUPT only every
-    // 3 seconds of the wait and sends nothing before its answer (checked): the answer comes about 3 or 6 seconds
-    // after the call started, and at about 6 it races the end of the grace (the INTERRUPT at 1 s + 5 s), so
-    // either outcome may come then. The INTERRUPT's own timing is checked by the unit tests (#88).
+    // a row lock: the server notices the in-band INTERRUPT only when it polls for one, every 2-3 seconds of the
+    // wait with the default configuration, and sends nothing before its answer (checked on 18c, 21c and 23ai): the
+    // answer comes about 3 or 6 seconds after the call started, and at about 6 it races the end of the grace (the
+    // INTERRUPT at 1 s + 5 s). The gvenzl images for 21c and later set BREAK_POLL_SKIP=1000 in sqlnet.ora, so
+    // there the server polls far less often, and the connection is closed. Either outcome may come. The
+    // INTERRUPT's own timing is checked by the unit tests (#88); out-of-band breaks by threadtests (#80).
     conn.exec("INSERT INTO itest_call_timeout VALUES (2)");
     conn.commit();
     auto holder = connectToServer();
