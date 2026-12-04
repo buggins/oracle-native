@@ -96,9 +96,14 @@ void testDrcp()
     auto pool = new ConnectionPool(serverDsn("server=pooled&pool_max=2"));
     scope (exit)
         pool.close();
+    Connection first;
     foreach (i; 0 .. 5)
     {
         auto c = pool.lockConnection();
+        if (i == 0)
+            first = c.connection;
+        // the idle check keeps the connection: nothing arrives after the session release (#101)
+        enforce(c.connection is first, "a returned connection was not reused");
         enforce(i == 0 || c.isSessionReleased, "returned connections release their session");
         checkSid(c, "pooled connection");
         if (i == 0)
