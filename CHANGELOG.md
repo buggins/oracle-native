@@ -6,6 +6,13 @@ All notable changes to oracle-native are documented here. The format follows
 
 ## Unreleased
 
+## 0.7.0 — 2026-12-04
+
+Opt-in out-of-band breaks, so that, where the server and the network allow, a
+cancel or the call timeout stops even a waiting call within milliseconds; and
+the corrected documentation of in-band cancels. A minor release: new API.
+Requires dbwire 0.9.11.
+
 ### Added
 
 - Out-of-band breaks, opt-in (`oob=true`, `ConnectionOptions.oob`; #80):
@@ -17,7 +24,15 @@ All notable changes to oracle-native are documented here. The format follows
   data (TCP on POSIX systems: not over TLS, not on Windows);
   `Connection.outOfBandBreaks` tells. Off by default: networks that drop
   urgent data (Docker's port proxy for published ports) make connecting fail
-  after `connect_timeout`. Needs dbwire 0.9.11 (`UrgentDataTransport`).
+  after `connect_timeout`, with a hint in the error (with no connect
+  timeout, it hangs).
+
+### Changed
+
+- The reset handshake sends its RESET under the connection's write lock, on
+  every connection: it can't overtake the INTERRUPT of a cancel from another
+  thread, which the server would take for a second break, failing the next
+  call with ORA-01013 (#80).
 
 ### Fixed
 
@@ -25,7 +40,7 @@ All notable changes to oracle-native are documented here. The format follows
   That came from the `gvenzl` container images, which set `DISABLE_OOB=ON`
   and `BREAK_POLL_SKIP=1000`; with the default configuration the server
   notices an in-band cancel within a few seconds there too (checked on 18c,
-  21c and 23ai).
+  21c and 23ai; #80).
 
 ## 0.6.2 — 2026-11-27
 
