@@ -602,7 +602,8 @@ final class Connection : Poolable, IdleCheck
     fetched. The call then fails with ORA-01013 and the connection stays
     usable. This is the one method that may be called from another thread
     (or task); it does nothing when the connection isn't busy, while a
-    pipeline runs, and for a fiber-mode connection called from another
+    pipeline's requests are in flight on 23ai (see `oracle.pipeline`), and for
+    a fiber-mode connection called from another
     thread than its own (its socket belongs to that thread's event loop).
 
     Like every client's cancel, it races with the end of the call: a cancel
@@ -3216,6 +3217,8 @@ version (unittest)
         const(ubyte)[][] pieces; // TimeoutMode.trickles: the answer, one piece per wait
         bool interruptSeen;
         bool recursive; // answer the INTERRUPT with ORA-00604 over ORA-01013 (#105)
+        bool interruptAnswered;
+        const(ubyte)[][] laterResponses; // after the INTERRUPT's answer: one per request (data packet) (#106)
         Duration[] ackWaits; // TimeoutMode.trickles: the time each wait after the INTERRUPT was given
 
         this() @safe
@@ -3238,13 +3241,21 @@ version (unittest)
             }
             mock.write(data);
             if (!interrupt)
+            {
+                if (interruptAnswered && data.length > 4 && data[4] == PacketType.data && laterResponses.length)
+                {
+                    mock.feed(laterResponses[0]);
+                    laterResponses = laterResponses[1 .. $];
+                }
                 return;
+            }
             final switch (mode)
             {
             case TimeoutMode.answers:
             case TimeoutMode.userCancel:
                 mock.feed(markerPacket(MarkerType.reset));
                 mock.feed(recursive ? recursiveErrorResponse(1013) : errorResponse(1013));
+                interruptAnswered = true;
                 break;
             case TimeoutMode.silent:
                 break;
@@ -3432,6 +3443,37 @@ version (unittest)
         t.mock.feed(errorResponse(0));
         conn.exec("UPDATE t SET n = 2");
     }
+}
+
+// A pipeline before 23ai runs its statements as calls, so the call timeout covers each: its error is a
+// StatementTimeoutException, also under ORA-00604; with continueOnError it is in the results and the next statement
+// runs, without it run() throws it and the next one doesn't run (#106)
+@safe unittest
+{
+    import core.time : msecs;
+    import std.exception : collectException;
+
+    foreach (recursive; [false, true])
+        foreach (continueOnError; [true, false])
+        {
+            auto t = new TimeoutServer;
+            t.mode = TimeoutMode.answers;
+            t.recursive = recursive;
+            ConnectionOptions o;
+            o.callTimeout = 1.msecs;
+            auto conn = Connection.scripted(t, scriptedFieldVersion, o);
+            assert(!conn.supportsPipelining);
+            t.laterResponses = [errorResponse(0), errorResponse(0)];
+            auto p = conn.pipeline().exec("UPDATE t SET n = 1").exec("UPDATE t SET n = 2");
+            const(ServerException) e = continueOnError ? p.run(true)[0].error
+                : collectException!ServerException(
+                        p.run());
+            assert(cast(const(StatementTimeoutException)) e, e is null ? "no error" : e.msg);
+            assert(e.code == 1013 && e.causeCode == 1013);
+            assert(t.laterResponses.length == (continueOnError ? 1 : 2)); // the second statement ran, or not
+            assert(conn.isOpen && !conn.isBusy && !conn.cancelPending);
+            conn.exec("UPDATE t SET n = 3"); // (the remaining response)
+        }
 }
 
 // Out-of-band breaks: the call timeout (and cancel()) send an urgent byte, then the INTERRUPT, which gets the one

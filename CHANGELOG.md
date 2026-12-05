@@ -14,6 +14,10 @@ All notable changes to oracle-native are documented here. The format follows
   plain `ServerException(604)` (ddbc's cancel test hit it, buggins/ddbc#297), and a session killed during
   recursive SQL left the connection open for the pool to hand out again. Both go by the error behind it now
   (#105).
+- The docs said the call timeout and `cancel` don't cover pipelines. On servers before 23ai they cover each
+  statement (run one by one; a timeout is a `StatementTimeoutException`, and with `continueOnError` it is in
+  the results and the next statements still run). On 23ai they cover every round trip except the one that
+  sends the requests, which only `receive_timeout` bounds (#106).
 
 ### Added
 

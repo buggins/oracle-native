@@ -262,7 +262,8 @@ struct ConnectionOptions
     wait for the server's response, summed over its reads, so the transfer of
     a large response counts too (like OCI's call timeout); in seconds (`1.5`),
     while python-oracledb's `call_timeout` is in milliseconds. `Duration.zero`
-    (the default): no limit. The login and pipelines aren't covered. When it
+    (the default): no limit. The login isn't covered, nor the round trip of a
+    pipeline's requests on 23ai (see `oracle.pipeline`). When it
     runs out, the call is cancelled (as
     `Connection.cancel` does) and the server's ORA-01013 is thrown as a
     `StatementTimeoutException`; the connection stays usable, and an open
