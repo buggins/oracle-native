@@ -6,6 +6,14 @@ All notable changes to oracle-native are documented here. The format follows
 
 ## Unreleased
 
+## 0.8.0 — 2026-12-05
+
+Errors under ORA-00604 (recursive SQL) and ORA-12801 (parallel query server)
+are classified by the error behind them: the call timeout and `sessionLost`
+recognise them, and the new `ServerException.causeCode` gives its number
+(#105). The docs say how the call timeout and `cancel` cover pipelines (#106).
+A minor release: new API (`causeCode`).
+
 ### Fixed
 
 - An error that stops recursive SQL arrives as ORA-00604 with the error itself on the next line, e.g.
@@ -13,17 +21,17 @@ All notable changes to oracle-native are documented here. The format follows
   operation`. The call timeout and `sessionLost` looked only at the top code: such a timeout came back as a
   plain `ServerException(604)` (ddbc's cancel test hit it, buggins/ddbc#297), and a session killed during
   recursive SQL left the connection open for the pool to hand out again. Both go by the error behind it now
-  (#105).
+  (#105, PR #107).
 - The docs said the call timeout and `cancel` don't cover pipelines. On servers before 23ai they cover each
   statement (run one by one; a timeout is a `StatementTimeoutException`, and with `continueOnError` it is in
   the results and the next statements still run). On 23ai they cover every round trip except the one that
-  sends the requests, which only `receive_timeout` bounds (#106).
+  sends the requests, which only `receive_timeout` bounds (#106, PR #108).
 
 ### Added
 
 - `ServerException.causeCode`: the number of the error behind ORA-00604 (recursive SQL) and ORA-12801
   (parallel query server), from the next lines of the message (PL/SQL backtrace lines skipped); `code` for
-  other errors (#105).
+  other errors (#105, PR #107).
 
 ## 0.7.1 — 2026-12-04
 
