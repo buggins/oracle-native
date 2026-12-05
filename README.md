@@ -162,7 +162,12 @@ foreach (row; results[2].result)
 
 On 23ai the statements go to the server together and their responses are read
 afterwards (`conn.supportsPipelining`); older servers run them one by one. A
-query's rows are all read before `run` returns.
+query's rows are all read before `run` returns. On 23ai the call timeout and
+`cancel` don't cover the round trip of the requests (only `receive_timeout`
+bounds it, by closing the connection), only the round trips after it. On
+older servers they cover each statement on its own: each gets the whole call
+timeout, and with `run(true)` the statements after a timed-out or cancelled
+one still run.
 
 ## Structs
 

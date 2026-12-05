@@ -25,6 +25,17 @@ the errors are in the results. An error that ends the session
 modes, like a lost connection: `run` throws it, the connection is closed, and
 the operations before it may have run.
 
+On 23ai, the call timeout (`Connection.callTimeout`) and `Connection.cancel`
+don't cover the round trip of the requests: the server's answer to a cancel
+couldn't be told from a statement's response. Only `receive_timeout`
+(`ConnectionOptions.receiveTimeout`) bounds it, by closing the connection.
+They cover the round trips after it (the rest of a query's rows, LOB and JSON
+columns). Older servers run each statement as an ordinary call, which both
+cover one at a time: each statement gets the whole call timeout, and a
+timeout or a cancel stops the running statement only. Its error (for a
+timeout a `StatementTimeoutException`) is thrown, or with `continueOnError`
+it is in the results and the following statements still run (#106).
+
 Copyright: Copyright © 2026, Vadim Lopatin
 License:   $(LINK2 https://www.boost.org/LICENSE_1_0.txt, Boost License 1.0).
 +/
