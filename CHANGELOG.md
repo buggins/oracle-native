@@ -6,6 +6,21 @@ All notable changes to oracle-native are documented here. The format follows
 
 ## Unreleased
 
+### Fixed
+
+- An error that stops recursive SQL arrives as ORA-00604 with the error itself on the next line, e.g.
+  `ORA-00604: error occurred at recursive SQL level 1` over `ORA-01013: user requested cancel of current
+  operation`. The call timeout and `sessionLost` looked only at the top code: such a timeout came back as a
+  plain `ServerException(604)` (ddbc's cancel test hit it, buggins/ddbc#297), and a session killed during
+  recursive SQL left the connection open for the pool to hand out again. Both go by the error behind it now
+  (#105).
+
+### Added
+
+- `ServerException.causeCode`: the number of the error behind ORA-00604 (recursive SQL) and ORA-12801
+  (parallel query server), from the next lines of the message (PL/SQL backtrace lines skipped); `code` for
+  other errors (#105).
+
 ## 0.7.1 — 2026-12-04
 
 The pool drops connections whose session ended while they were idle

@@ -124,7 +124,10 @@ Statements are kept parsed per connection (option `statement_cache_size`,
 default 20) and run again with new values only. `Connection.cancel` (from
 another thread or task; for a fiber-mode connection, a task of its own
 thread) stops a running call with ORA-01013; a call that ends before the
-server sees the cancel keeps its result. The server notices this in-band
+server sees the cancel keeps its result. When the cancel stops recursive SQL
+(the server's own statements for a call, such as dictionary lookups), the
+error is ORA-00604 with the ORA-01013 on its next line: check
+`ServerException.causeCode == 1013`, not `code`. The server notices this in-band
 cancel when it polls for one: at once while it works, every 2 seconds or so
 in a row-lock wait and about 5 seconds in `DBMS_SESSION.SLEEP` (much less
 often when its `sqlnet.ora` sets a high `BREAK_POLL_SKIP`, as the `gvenzl`
@@ -137,7 +140,8 @@ some networks drop urgent data, Docker's port proxy for published ports
 among them, and then connecting fails after `connect_timeout`. The option
 `call_timeout` (seconds) cancels a call (one round trip, its transfer
 included) that waits longer for the server, and
-throws `StatementTimeoutException` (ORA-01013); if the server then sends
+throws `StatementTimeoutException` (ORA-01013, also when it arrives under
+ORA-00604); if the server then sends
 nothing for 5 seconds, or the cancel can't be sent, the connection is closed.
 `Connection.callTimeout`
 changes it on an open connection, from the next call (each fetch of more rows

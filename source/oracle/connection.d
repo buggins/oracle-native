@@ -2131,7 +2131,7 @@ final class Connection : Poolable, IdleCheck
 
     private void throwIfError(const ErrorInfo e) @safe
     {
-        if (e.number == 1013 && timedOut)
+        if (timedOut && errorCause(e.number, e.message) == 1013) // also under ORA-00604 (#105)
         {
             timedOut = false;
             throw new StatementTimeoutException(e.message, currentCallTimeout.toString());
@@ -2744,6 +2744,16 @@ version (unittest)
         putError(w, number, cursorId, "ORA-" ~ to!string(number) ~ ": scripted");
         return dataPacket(w.data);
     }
+
+    /// ORA-00604 over the error `number`: it stopped recursive SQL (#105).
+    private ubyte[] recursiveErrorResponse(uint number) @safe
+    {
+        import std.format : format;
+
+        TtcWriter w;
+        putError(w, 604, 1, format("ORA-00604: error occurred at recursive SQL level 1\nORA-%05d: scripted", number));
+        return dataPacket(w.data);
+    }
 }
 
 // query!T: a value that doesn't convert closes the result (a foreach has no handle to close it)
@@ -2910,6 +2920,16 @@ version (unittest)
         conn.exec("DELETE FROM t");
     catch (ServerException e)
         thrown = e.sessionLost;
+    assert(thrown && !conn.isOpen);
+    // also under ORA-00604, when the session ended during recursive SQL (#105)
+    t = new MockTransport;
+    conn = Connection.scripted(t);
+    t.feed(recursiveErrorResponse(28));
+    thrown = false;
+    try
+        conn.exec("DELETE FROM t");
+    catch (ServerException e)
+        thrown = e.sessionLost && e.code == 604 && e.causeCode == 28;
     assert(thrown && !conn.isOpen);
 }
 
@@ -3195,6 +3215,7 @@ version (unittest)
         void delegate() @safe userCancel; // TimeoutMode.userCancel: called on the first wait
         const(ubyte)[][] pieces; // TimeoutMode.trickles: the answer, one piece per wait
         bool interruptSeen;
+        bool recursive; // answer the INTERRUPT with ORA-00604 over ORA-01013 (#105)
         Duration[] ackWaits; // TimeoutMode.trickles: the time each wait after the INTERRUPT was given
 
         this() @safe
@@ -3223,7 +3244,7 @@ version (unittest)
             case TimeoutMode.answers:
             case TimeoutMode.userCancel:
                 mock.feed(markerPacket(MarkerType.reset));
-                mock.feed(errorResponse(1013));
+                mock.feed(recursive ? recursiveErrorResponse(1013) : errorResponse(1013));
                 break;
             case TimeoutMode.silent:
                 break;
@@ -3378,6 +3399,35 @@ version (unittest)
                 assert(w == 5.seconds, w.toString());
             break;
         }
+        assert(conn.isOpen && !conn.isBusy && !conn.cancelPending);
+        t.mock.feed(errorResponse(0));
+        conn.exec("UPDATE t SET n = 2");
+    }
+}
+
+// An INTERRUPT that stops recursive SQL gets ORA-00604 over ORA-01013: a timeout still, a user's cancel the server's
+// ORA-00604 (#105)
+@safe unittest
+{
+    import core.time : msecs;
+    import std.exception : collectException;
+
+    foreach (mode; [TimeoutMode.answers, TimeoutMode.userCancel])
+    {
+        auto t = new TimeoutServer;
+        t.mode = mode;
+        t.recursive = true;
+        ConnectionOptions o;
+        o.callTimeout = 1.msecs;
+        auto conn = Connection.scripted(t, scriptedFieldVersion, o);
+        if (mode == TimeoutMode.userCancel)
+            t.userCancel = &conn.cancel;
+        const e = collectException!ServerException(conn.exec("UPDATE t SET n = 1"));
+        assert(e !is null && e.causeCode == 1013);
+        if (mode == TimeoutMode.answers)
+            assert(cast(const(StatementTimeoutException)) e && e.code == 1013, e.msg);
+        else
+            assert(!cast(const(StatementTimeoutException)) e && e.code == 604, e.msg);
         assert(conn.isOpen && !conn.isBusy && !conn.cancelPending);
         t.mock.feed(errorResponse(0));
         conn.exec("UPDATE t SET n = 2");
