@@ -21,12 +21,12 @@
         "./bench"
     ],
     "dependencies": {
-        "dbwire:types": "~>0.9.13",
-        "dbwire:io": "~>0.9.13",
-        "dbwire:tls": "~>0.9.13",
-        "dbwire:client": "~>0.9.13",
-        "dbwire:crypto": "~>0.9.13",
-        "dbwire:charset": "~>0.9.13",
+        "dbwire:types": "~>1.0",
+        "dbwire:io": "~>1.0",
+        "dbwire:tls": "~>1.0",
+        "dbwire:client": "~>1.0",
+        "dbwire:crypto": "~>1.0",
+        "dbwire:charset": "~>1.0",
         "vibe-core": {
             "version": ">=1.22.0 <3.0.0",
             "optional": true
