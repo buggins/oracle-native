@@ -420,8 +420,12 @@ struct ConnectionOptions
     /++
     Parses Easy Connect: `[tcp://|tcps://]host[:port][/service][:server][/instance][?param=value&...]`.
 
-    Throws: `ClientException` if the string is malformed or a parameter is unknown or invalid,
-    or if the I/O mode keys give different modes.
+    It has no user and password: they are set separately, or given in a URL
+    (`fromDsn`). `scott/tiger@host/service` is refused.
+
+    Throws: `ClientException` if the string is malformed or has an `@` outside
+    the parameters' values, if a parameter is unknown or invalid, or if the
+    I/O mode keys give different modes.
     +/
     static ConnectionOptions fromEasyConnect(string text) @safe
     {
@@ -429,6 +433,11 @@ struct ConnectionOptions
         import std.string : indexOf, startsWith, toLower;
         import dbwire.client.hosts : parseHostPort;
 
+        // An '@' means a user and password, which would be read as the host and service. The message quotes
+        // nothing: any part of the text may belong to the password.
+        if (hasUserInfo(text))
+            throw new ClientException("An Easy Connect string cannot contain a user and password ('@' found): "
+                    ~ "use oracle://user:password@host/service, or set them separately");
         string s = text;
         string[string] params;
         if (auto q = s.findSplit("?"))
@@ -1323,4 +1332,39 @@ private string[2][] dnPairs(string dn) @safe pure
     // Easy Connect too
     assert(ConnectionOptions.parse("h/S?IO=vibe").ioMode == IoMode.vibe);
     assertThrown!ClientException(ConnectionOptions.parse("h/S?io=vibe&IO=phobos"));
+}
+
+// Whether an Easy Connect string has an '@' before its parameters or in a parameter's name (the password may
+// contain a '?'); in a value it is fine.
+private bool hasUserInfo(string easyConnect) @safe pure
+{
+    import std.algorithm.searching : canFind, findSplit;
+    import std.array : split;
+
+    const parts = easyConnect.findSplit("?");
+    if (parts[0].canFind('@'))
+        return true;
+    foreach (pair; parts[2].split("&"))
+        if (pair.findSplit("=")[0].canFind('@'))
+            return true;
+    return false;
+}
+
+// Easy Connect with a user and password is refused, without showing any of it (#111)
+@safe unittest
+{
+    import std.algorithm.searching : canFind;
+    import std.exception : collectException;
+
+    foreach (s; [
+        "scott/tiger@db/svc", "scott/tiger@db", "scott:12/tiger@db/svc", "tcps://scott:tiger/x@db/svc",
+        "scott/ti?tiger@db/svc", "scott/ti?a=1&tiger@db/svc", "scott/tiger@//db:1521/svc"
+    ])
+    {
+        auto e = collectException!ClientException(ConnectionOptions.parse(s));
+        assert(e !is null, s);
+        assert(!e.msg.canFind("tiger") && !e.msg.canFind("scott") && e.msg.canFind("oracle://"), e.msg);
+    }
+    const o = ConnectionOptions.parse("db:1521/svc?user=scott&password=t@ger");
+    assert(o.hosts.length == 1 && o.hosts[0].host == "db" && o.serviceName == "svc" && o.password == "t@ger");
 }
