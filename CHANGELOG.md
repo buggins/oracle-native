@@ -6,11 +6,31 @@ All notable changes to oracle-native are documented here. The format follows
 
 ## Unreleased
 
+## 0.9.0 — 2026-12-30
+
+dbwire 1.0, with two security fixes, and Easy Connect strings with a user and
+password are refused; upgrading is recommended. A minor release because of the
+changes to connection strings.
+
+### Changed
+
+- Requires dbwire `~>1.0`. A project that uses several of the connectors, or ddbc, needs releases of all of them
+  that accept dbwire 1.0.
+- An `@` in the path or a parameter's name of a connection string must be percent-encoded: write
+  `oracle://host/a%40b`, not `oracle://host/a@b`. In a parameter's value it still needs no encoding
+  (buggins/dbwire#126).
+
 ### Fixed
 
 - An Easy Connect string with a user and password, as typed for SQL*Plus (`scott/tiger@db/svc`), is refused. It was
   read as host `scott` and service `tiger@db`, so the client tried to connect to the wrong host, and for some
   passwords the error showed a part of them (#111).
+- Errors about a connection string no longer show a password with an unescaped `/` or `?`. A string such as
+  `oracle://user:12/34@host/db` is refused; it was read as host `user`, port 12, so the client tried to connect to the
+  wrong host (buggins/dbwire#126). `oracle://user:12?x=34@host/db` is still read that way, because an `@` in a
+  parameter's value is allowed: percent-encode passwords.
+- A secure connection that must verify the server's name is refused when there is no name. With an empty host, set
+  in code or sent by a listener's redirect, any certificate of a trusted CA was accepted (buggins/dbwire#127).
 
 ## 0.8.0 — 2026-12-05
 
