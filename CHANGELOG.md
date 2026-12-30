@@ -6,6 +6,12 @@ All notable changes to oracle-native are documented here. The format follows
 
 ## Unreleased
 
+### Fixed
+
+- An Easy Connect string with a user and password, as typed for SQL*Plus (`scott/tiger@db/svc`), is refused. It was
+  read as host `scott` and service `tiger@db`, so the client tried to connect to the wrong host, and for some
+  passwords the error showed a part of them (#111).
+
 ## 0.8.0 — 2026-12-05
 
 Errors under ORA-00604 (recursive SQL) and ORA-12801 (parallel query server)
